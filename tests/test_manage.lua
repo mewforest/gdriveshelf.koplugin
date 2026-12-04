@@ -25,6 +25,35 @@ H.test('download inventory groups both archive pools by folder and actual on-dis
  assert(Manage.inBranch(core.state.folders,'alpha','home'))
  assert(not Manage.inBranch(core.state.folders,'beta','home'))
 end)
+H.test('title storage only counts matching owned archives and exact selections',function()
+ local core,protected=fixture()
+ local s=core.state
+ s.folders['alpha-sub']={name='Vol. 1',parent_id='alpha'}
+ s.entries.b.parent_id='alpha-sub'
+ core.jobs={enqueue=function(_,_,work,done)done(work());return true end}
+ local prototype={}
+ Manage.install(prototype,{root='/plugin',bytes=tostring,message=function()end})
+ local menus,selected={},nil
+ local shelf=setmetatable({core=core,menu=function(_,_,rows)
+  local menu={item_table=rows};menus[#menus+1]=menu;return menu
+ end,replaceMenu=function(_,menu,rows)menu.item_table=rows end},{__index=prototype})
+ shelf.confirmManagedRemoval=function(_,entries,_,eligibility)
+  selected=entries
+  assert(eligibility()(s.entries.b,entries[1]))
+  s.folders['alpha-sub'].parent_id='beta'
+  assert(not eligibility()(s.entries.b,entries[1]))
+ end
+ local scope=shelf:showTitleStorage(s.folders.alpha)
+ H.eq(scope.item_table[2].mandatory,'200')
+ H.eq(scope.item_table[3].mandatory,'400')
+ scope.item_table[3].callback()
+ local picker=menus[2]
+ H.eq(#picker.item_table,3)
+ H.eq(picker.item_table[3].text,'Vol. 1 / b')
+ picker.item_table[3].callback()
+ picker.item_table[2].callback()
+ H.eq(#selected,1);H.eq(selected[1].id,'b')
+end)
 H.test('selective deletion rechecks protection and identity and preserves queued work',function()
  local core,protected=fixture()
  local targets=Manage.inventory(core)[1].entries
@@ -165,7 +194,22 @@ H.test('memory stats render on the existing menu after asynchronous storage work
  H.eq(menus,1);H.eq(headers,1);H.eq(updates,0)
  local data={disk={free=80,total=100},usage={auto=1,offline=2,meta=3},progress=4,index=5}
  pending[1](data)
- H.eq(updates,1);H.eq(memory.item_table[1].text,'Choose downloads to remove');H.eq(memory.item_table[4].mandatory,'2')
+ H.eq(updates,1);H.eq(memory.item_table[1].text,'Configure cache limits');H.eq(memory.item_table[2].text,'Choose downloads to remove');H.eq(memory.item_table[4].mandatory,'2')
  memory.refreshMemory();pending[2](data)
  H.eq(updates,2);H.eq(menus,1);H.eq(headers,1)
+end)
+
+H.test('connection screens offer renewal for a connected expired account',function()
+ local prototype={}
+ Manage.install(prototype,{})
+ local renewed=0
+ local shelf=setmetatable({core={auth_error=true,credentials={account_email='account@example.com'},state={folders={}}},
+  settings={home='root'},hasCredentials=function()return true end,
+  showAuthorizationRenewal=function()renewed=renewed+1 end},{__index=prototype})
+ local rows=shelf:connectionRows()
+ H.eq(rows[2].text,'Renew Google Drive authorization')
+ rows[2].callback()
+ H.eq(renewed,1)
+ shelf.core.auth_error=nil
+ H.eq(shelf:connectionRows()[2].text,'Switch account')
 end)

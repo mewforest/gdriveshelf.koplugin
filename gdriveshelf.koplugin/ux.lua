@@ -230,9 +230,9 @@ return function(Shelf,env)
   end)
  end
  function Shelf:browserStatus()
-  if self.browser_error then return tr('Could not load this folder')end
   local parts={};local state=self.core.networkState and self.core:networkState()or'online'
-  local labels={offline='Offline mode',sleep='Waiting for the device to wake',retry='Waiting before retry',auth='Authorization is required'}
+  if self.browser_error and state~='auth' then return tr('Could not load this folder')end
+  local labels={offline='Offline mode',sleep='Waiting for the device to wake',retry='Waiting before retry',auth='Authorization expired · Settings → Connection and startup'}
   if labels[state]then parts[#parts+1]=tr(labels[state])end
   if self.core.progress_job and self.core.progress_job.parent_id==self.folder_id then parts[#parts+1]=tr('Loading reading progress…')end
   if self.browser_loading then parts[#parts+1]=tr('Loading folder…')end
@@ -563,6 +563,13 @@ return function(Shelf,env)
   },{icons=true})
   return menu
  end
+ local function addFolderStorageActions(rows,position,shelf,folder,dismiss)
+  if folder.id=='root' then return end
+  table.insert(rows,position,{icon_file=env.root..'/resources/icons/download-folder.svg',text=tr('Download next chapters'),
+   callback=function()dismiss();shelf:showNextChapterDownload(folder)end})
+  table.insert(rows,position+1,{icon='column.three',text=tr('Storage for this title'),
+   callback=function()dismiss();shelf:showTitleStorage(folder)end})
+ end
  function Shelf:showFolderActions(parent,offline)
   local folder=self.core.state.folders[parent]or{id=parent,name=parent,is_folder=true}
   local menu
@@ -577,6 +584,7 @@ return function(Shelf,env)
    {icon='appbar.settings',text=tr('Settings'),callback=function()self:showSettings()end},
    {icon='info',text=tr('About Google Drive Shelf'),callback=function()self:showAbout()end},
   }
+  addFolderStorageActions(rows,2,self,folder,function()close(menu)end)
   if self.settings.index_enabled then
    table.insert(rows,3,{icon='cre.render.reload',text=tr('Library indexing'),callback=function()self:showIndexScreen()end})
   end
@@ -647,6 +655,7 @@ return function(Shelf,env)
     if not self.core:deepScan(folder)then env.message(tr('Go online to scan covers.'))end
    end}
   end
+  addFolderStorageActions(rows,3,self,folder,function()close(menu)end)
   menu=self:menu(folder.name,rows,{icons=true})
   return menu
  end
@@ -721,7 +730,7 @@ return function(Shelf,env)
    self.download_dialog=nil
    self._end_dialog=nil
    if dialog then UI():close(dialog)end
-   if not path then env.problem(err);return end
+   if not path then self:reportRequestError(err);return end
    self:openDownloadedEntry(entry,resume,path)
   end
   if not cached then

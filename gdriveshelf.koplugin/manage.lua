@@ -119,11 +119,12 @@ local function sameTargets(first,second)
  end
  return true
 end
-function M.inventory(core)
+function M.inventory(core,branch)
  local groups={}
  local registry=core.storage:bookRegistry()
  for id,entry in pairs(core.state.entries)do
-  if entry.ready and isArchive(entry)then
+  if entry.ready and isArchive(entry)
+   and (not branch or M.inBranch(core.state.folders,entry.parent_id,branch))then
    local owned,attr=core.storage:managedPath(entry,registry)
    if owned and attr then
     local parent=entry.parent_id or 'root'
@@ -260,7 +261,7 @@ function M.install(Shelf,env)
  local function measure(core,key,work,done)
   return core.jobs:enqueue(key,work,done,true,nil,nil,true,{timeout=30})
  end
- function Shelf:confirmManagedRemoval(targets,finished)
+ function Shelf:confirmManagedRemoval(targets,finished,eligibility)
   local core=self.core
   if #targets==0 then env.message(tr('No downloaded files'));return end
   local size=0
@@ -268,10 +269,10 @@ function M.install(Shelf,env)
   UI():show(self:confirmation{text=F('Remove %d cached files (%s)?\nOpen files, progress and sync queues are kept.',#targets,env.bytes(size)),
    ok_text=tr('Remove'),ok_callback=function()
     if self.core~=core then return end
-    self:runManagedRemoval(core,targets,finished)
+    self:runManagedRemoval(core,targets,finished,eligibility)
    end})
  end
- function Shelf:runManagedRemoval(core,targets,finished)
+ function Shelf:runManagedRemoval(core,targets,finished,eligibility)
   if core.relocating or core.archive_removal then env.message(tr('Wait for the current storage operation to finish.'));return end
   local notice=require('ui/widget/infomessage'):new{text=tr('Removing cached files…')}
   UI():show(notice)
@@ -284,7 +285,7 @@ function M.install(Shelf,env)
    elseif result.skipped>0 then
     env.message(F('%d files removed, %d kept.',result.removed,result.skipped))
    else env.message(F('%d files removed.',result.removed))end
-  end)
+  end,eligibility)
  end
  function Shelf:removeTree(parent)
   local entries={}
@@ -292,6 +293,80 @@ function M.install(Shelf,env)
    if M.inBranch(self.core.state.folders,item.parent_id,parent)then entries[#entries+1]=item end
   end
   self:confirmManagedRemoval(entries)
+ end
+ local function showDownloadPicker(shelf,title,entries,removeAll,nameFor,finished,eligibility)
+  local selected,menu={},nil
+  local icon=env.root..'/resources/icons/trash.svg'
+  local function rows()
+   local result={{text=tr(removeAll),icon_file=icon,callback=function()
+    shelf:confirmManagedRemoval(entries,function()close(menu);finished()end,eligibility)
+   end},{text=tr('Remove selected files'),icon='check',callback=function()
+    local targets={}
+    for _,entry in ipairs(entries)do if selected[entry.id]then targets[#targets+1]=entry end end
+    shelf:confirmManagedRemoval(targets,function()close(menu);finished()end,eligibility)
+   end}}
+   for _,entry in ipairs(entries)do
+    result[#result+1]={text=nameFor(entry),checked=selected[entry.id]==true,mandatory=env.bytes(entry.size),callback=function()
+     selected[entry.id]=not selected[entry.id]
+     shelf:replaceMenu(menu,rows())
+    end}
+   end
+   return result
+  end
+  menu=shelf:menu(title,rows(),{icons=true,multiline=true,back=true})
+  return menu
+ end
+ function Shelf:showTitleStorage(folder)
+  local core,parent=self.core,folder.id
+  local pickerTitle=tr('Choose downloads to remove')
+  local menu=self:menu(F('Storage for this title: %s',folder.name),{{text=tr('Checking local downloads…'),select_enabled=false}},
+   {icons=true,multiline=true,back=true})
+  local function entryName(entry)
+   local parts={entry.name}
+   local id,seen=entry.parent_id,{}
+   while id and id~=parent and not seen[id]do
+    seen[id]=true
+    local child=core.state.folders[id]
+    if not child then break end
+    table.insert(parts,1,child.name or id)
+    id=child.parent_id
+   end
+   return table.concat(parts,' / ')
+  end
+  local function eligibility()
+   return function(entry,item)
+    return self.core==core and not core.retired and entry.ready and entry.parent_id==item.parent_id
+     and M.inBranch(core.state.folders,entry.parent_id,parent)
+   end
+  end
+  local function refresh()
+   if self.core~=core or menu._closed then return end
+   measure(core,'title-storage:'..parent,function()return M.inventory(core,parent)end,function(groups)
+    if self.core~=core or menu._closed then return end
+    if not groups then self:replaceMenu(menu,{{text=tr('Could not check local downloads'),select_enabled=false}});return end
+    local pools={auto={entries={},size=0},offline={entries={},size=0}}
+    local all={}
+    for _,group in ipairs(groups)do for _,entry in ipairs(group.entries)do
+     local pool=pools[entry.pool]
+     pool.entries[#pool.entries+1]=entry;pool.size=pool.size+entry.size
+     all[#all+1]=entry
+    end end
+    local function picker(list,title)
+     if self.core~=core or core.retired then return end
+     showDownloadPicker(self,title,list,'Remove all listed files',entryName,refresh,eligibility)
+    end
+    local rows={{text=tr('Includes subfolders'),select_enabled=false}}
+    for _,choice in ipairs{{'auto','Temporary reading cache'},{'offline','Permanent cache'}}do
+     local pool,label=pools[choice[1]],tr(choice[2])
+     rows[#rows+1]={text=label,mandatory=env.bytes(pool.size),select_enabled=#pool.entries>0,
+      callback=function()picker(pool.entries,label)end}
+    end
+    rows[#rows+1]={text=pickerTitle,select_enabled=#all>0,callback=function()picker(all,pickerTitle)end}
+    self:replaceMenu(menu,rows)
+   end)
+  end
+  refresh()
+  return menu
  end
  function Shelf:showManagedDownloads()
   local core=self.core
@@ -303,24 +378,8 @@ function M.install(Shelf,env)
     local rows={}
     for _,group in ipairs(groups or {})do
      rows[#rows+1]={icon='appbar.filebrowser',text=group.name,mandatory=env.bytes(group.size),callback=function()
-      local selected,documents={},nil
-      local function rowsForFolder()
-       local rows={{text=tr('Remove all downloads in this folder'),icon_file=env.root..'/resources/icons/trash.svg',callback=function()
-        self:confirmManagedRemoval(group.entries,function()close(documents);list()end)
-       end},{text=tr('Remove selected files'),icon='check',callback=function()
-        local targets={}
-        for _,entry in ipairs(group.entries)do if selected[entry.id]then targets[#targets+1]=entry end end
-        self:confirmManagedRemoval(targets,function()close(documents);list()end)
-       end}}
-       for _,entry in ipairs(group.entries)do
-        rows[#rows+1]={text=entry.name,checked=selected[entry.id]==true,mandatory=env.bytes(entry.size),callback=function()
-         selected[entry.id]=not selected[entry.id]
-         self:replaceMenu(documents,rowsForFolder())
-        end}
-       end
-       return rows
-      end
-      documents=self:menu(group.name,rowsForFolder(),{icons=true,multiline=true,back=true})
+      showDownloadPicker(self,group.name,group.entries,'Remove all downloads in this folder',
+       function(entry)return entry.name end,list)
      end}
     end
     if #rows==0 then rows[1]={text=tr(groups and 'No downloaded files'or 'Could not check local downloads'),select_enabled=false}end
@@ -368,8 +427,8 @@ function M.install(Shelf,env)
   end
   local function rows()
    local result={
+    {icon='appbar.settings',text=tr('Configure cache limits'),callback=function()self:showCacheLimits(refresh)end},
     {icon_file=env.root..'/resources/icons/trash.svg',text=tr('Choose downloads to remove'),callback=function()self:showManagedDownloads()end},
-    {icon='appbar.settings',text=tr('Cache limits'),callback=function()self:showCacheLimits(refresh)end},
    }
    for _,pool in ipairs{'auto','offline','meta'}do
     result[#result+1]={icon_file=env.root..'/resources/icons/trash.svg',text=tr(actions[pool]),mandatory=env.bytes(stats.usage and stats.usage[pool]),
@@ -587,6 +646,7 @@ function M.install(Shelf,env)
   local core=self.core
   local connected=self:hasCredentials()
   local account=connected and identity(core.credentials)
+  local renew=connected and core.auth_error
   local folder=connected and self.settings.home
   local folderRecord=folder and core.state.folders[folder]
   local folderLabel
@@ -596,7 +656,9 @@ function M.install(Shelf,env)
    favorites='Favorites',folder_shortcuts='Folder shortcuts',last='Most recent document'})[startup]or 'File browser'
   local rows={
    {text=account and F('Account: %s',account) or tr(connected and 'Account connected'or 'Google Drive is not connected yet.'),select_enabled=false},
-   {icon='wifi.secure.100',text=tr(connected and 'Switch account'or 'Connect Google Drive'),callback=function()self:showConnectionMethods(connected)end},
+   {icon='wifi.secure.100',text=tr(renew and 'Renew Google Drive authorization' or connected and 'Switch account'or 'Connect Google Drive'),callback=function()
+    if renew then self:showAuthorizationRenewal()else self:showConnectionMethods(connected)end
+   end},
    {icon='home',text=F('Home folder: %s',folderLabel),select_enabled=connected,callback=function()self:chooseHomeFolder(reopen)end},
    {icon='appbar.navigation',text=F('Start with: %s',tr(startupLabel)),callback=function()
     env.message(tr('Change this in KOReader’s file browser menu → Start with.'))

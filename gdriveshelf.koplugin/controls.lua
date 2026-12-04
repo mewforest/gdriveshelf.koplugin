@@ -242,7 +242,11 @@ return function(Shelf,env)
  function Shelf:showQueue()
   local core=self.core;local rows={{text=tr('Retry pending tasks'),callback=function()core:resetNetwork(nil,true);core.jobs:pump();self:showQueue()end}}
   local state=core.networkState and core:networkState()or'online'
-  if state~='online'then rows[#rows+1]={text=tr(({retry='Waiting before retry',offline='Offline mode',sleep='Waiting for the device to wake',auth='Authorization is required'})[state]or state),select_enabled=false}end
+  if state=='auth'then
+   rows[1]={text=tr('Renew Google Drive authorization'),callback=function()self:showAuthorizationRenewal()end}
+  elseif state~='online'then
+   rows[#rows+1]={text=tr(({retry='Waiting before retry',offline='Offline mode',sleep='Waiting for the device to wake'})[state]or state),select_enabled=false}
+  end
   local index=core:indexStatus()
   if index.running or index.paused then rows[#rows+1]={text=tr('Library indexing')..' · '..tr(indexPhase[index.phase]),callback=function()self:showIndexScreen()end}end
   if core.deep_job then local j=core.deep_job;rows[#rows+1]={text=tr('Scanning covers…')..' '..j.done..'/'..j.total..tr(' · cancel'),callback=function()core:cancelDeepScan();self:showQueue()end}end

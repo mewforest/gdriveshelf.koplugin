@@ -9,6 +9,43 @@ local Plugin=dofile('gdriveshelf.koplugin/main.lua')
 local SDR=require('gdriveshelf/sdr')
 local function instance(core,ui) return setmetatable({core=core,ui=ui or {}},{__index=Plugin}) end
 
+test('authorization renewal names the helper and offers the JSON chooser',function()
+ local p=instance({})
+ local options,chosen
+ p.confirmation=function(_,spec)options=spec;return spec end
+ p.pickCredentials=function()chosen=true end
+ p:reportRequestError({code='auth',message='Provider status'})
+ assert(options.text:find('gdriveshelf%-authorize%.py'))
+ assert(options.text:find('Connection and startup',1,true))
+ assert(options.ok_text=='Choose authorization JSON' and not chosen)
+ options.ok_callback();assert(chosen)
+end)
+test('manga storage and batch download are available from both folder menus',function()
+ local folder={id='series',is_folder=true,name='Title'}
+ local p=instance({state={folders={series=folder}}})
+ p.settings={}
+ local actions={}
+ p.showTitleStorage=function(_,f)assert(f==folder);actions[#actions+1]='storage' end
+ p.showNextChapterDownload=function(_,f)assert(f==folder);actions[#actions+1]='batch' end
+ p.menu=function(_,_,rows)return {item_table=rows,onCloseAllMenus=function()end} end
+ for _,menu in ipairs{p:folderActions(folder),p:showFolderActions(folder.id)}do
+  for _,row in ipairs(menu.item_table)do
+   if row.text=='Storage for this title' or row.text=='Download next chapters'then row.callback()end
+  end
+ end
+ assert(table.concat(actions,',')=='batch,storage,batch,storage')
+end)
+test('About displays the plugin version',function()
+ local p=instance({})
+ local savedDevice,savedRender,savedInfo=package.loaded.device,package.loaded['ui/renderimage'],package.loaded['ui/widget/infomessage']
+ package.loaded.device={screen={scaleBySize=function(_,size)return size end}}
+ package.loaded['ui/renderimage']={renderImageFile=function()end}
+ package.loaded['ui/widget/infomessage']={new=function(_,options)return options end}
+ p:showAbout()
+ assert(shown[#shown].text:match('Version: [%d.]+'))
+ package.loaded.device,package.loaded['ui/renderimage'],package.loaded['ui/widget/infomessage']=savedDevice,savedRender,savedInfo
+end)
+
 test('active identity requires the exact cached file path',function()
  local p=instance({state={entries={a={id='a',path='/cache/a.cbz',ready=true,version='cached'}},docs={a={id='a',version='remote'}}}},{document={file='/cache/a.cbz'}})
  assert(p:activeEntry().id=='a' and p:activeEntry().version=='cached');p.ui.document.file='/other/a.cbz';assert(not p:activeEntry())

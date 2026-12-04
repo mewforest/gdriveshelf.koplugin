@@ -28,7 +28,24 @@ end
 local function bytes(n)return formatBytes(n,1000,{'B','kB','MB','GB','TB'})end
 local function binaryBytes(n)return formatBytes(n,1024,{'B','KiB','MiB','GiB','TiB'})end
 local function message(text)ui():show(require('ui/widget/infomessage'):new{text=tostring(text),timeout=5})end
-local function problem(e)message(tr(type(e)=='table' and (e.message or e.code) or e or "Could not complete the action"))end
+local authorizationRenewal='Google Drive authorization has expired. On your computer, run gdriveshelf-authorize.py and sign in again. Copy the new gdriveshelf-credentials.json to this device. In Google Drive Shelf, open Settings → Connection and startup to import the new JSON.'
+local function authorizationError(e)
+ return type(e)=='table' and (e.code=='auth' or e.code=='unauthorized')
+end
+local function problem(e)
+ if authorizationError(e)then
+  ui():show(require('ui/widget/infomessage'):new{text=tr(authorizationRenewal)})
+  return
+ end
+ message(tr(type(e)=='table' and (e.message or e.code) or e or "Could not complete the action"))
+end
+local function pluginVersion()
+ local file=io.open(pluginRoot..'/PACKAGE_VERSION','rb')
+ if not file then return '0.0.0-dev' end
+ local version=(file:read(64) or ''):match('^%s*(%S+)%s*$')
+ file:close()
+ return version or '0.0.0-dev'
+end
 local function stamp(e)return {id=e.id,version=e.version,checksum=e.checksum,modified_time=e.modified_time}end
 local function sameBook(a,b)return SDR.sameBook(a,b)end
 function Shelf:runAction(callback,...)
@@ -127,9 +144,7 @@ function Shelf:getCore()
   shared.core=core
   local logdir=require('datastorage'):getDataDir()..'/gdriveshelf/logs'
   if self.settings.diagnostics then storage:mkdir(logdir)end
-  local version='0.0.0-dev';local vf=io.open(pluginRoot..'/PACKAGE_VERSION','rb')
-  if vf then version=(vf:read(64)or version):gsub('%s+$','');vf:close()end
-  shared.core.logger=require('gdriveshelf/diagnostics').new{dir=logdir,enabled=function()return self.settings.diagnostics==true end,version=version,runtime=jit.os..' '..jit.arch}
+  shared.core.logger=require('gdriveshelf/diagnostics').new{dir=logdir,enabled=function()return self.settings.diagnostics==true end,version=pluginVersion(),runtime=jit.os..' '..jit.arch}
   jobs.logger=shared.core.logger
   if not credentials.refresh_token then core.auth_error=true end
   core.oncredentials=function(c)
@@ -299,6 +314,17 @@ function Shelf:showConnectionSetup()
  },{icons=true,perpage=7,multiline=true})
  return self.connection_menu
 end
+function Shelf:showAuthorizationRenewal()
+ ui():show(self:confirmation{
+  text=tr(authorizationRenewal),
+  ok_text=tr('Choose authorization JSON'),
+  ok_callback=function()self:pickCredentials()end,
+ })
+end
+function Shelf:reportRequestError(err)
+ if authorizationError(err)then return self:showAuthorizationRenewal()end
+ problem(err)
+end
 function Shelf:showAuthorizationHelp()
  ui():show(require('ui/widget/infomessage'):new{text=tr("Use gdriveshelf-credentials.json created by authorize.py after signing in on your computer. The Desktop client JSON downloaded from Google Cloud is only an input to that utility.\n\nDownload gdriveshelf-authorize.py from the same GitHub release.\n\nDownloads is a suitable location on Android. The usual full path is:\n/storage/emulated/0/Download/gdriveshelf-credentials.json\n\nDo not share this file: it contains access tokens.")})
 end
@@ -422,7 +448,7 @@ function Shelf:writeChapterMark(entry,path)
 end
 function Shelf:openDownloadedEntry(entry,resume,path,e)
   self._end_dialog=nil
-  if not path then problem(e);return end
+  if not path then self:reportRequestError(e);return end
   local reset,reset_error=self:applyLocalChapterReset(entry,path)
   if not reset then self.core.opening_id=nil;problem(reset_error);return end
   local DocSettings=require('docsettings')
@@ -822,7 +848,7 @@ function Shelf:showAbout()
  local size=require('device').screen:scaleBySize(100)
  local logo=require('ui/renderimage'):renderImageFile(pluginRoot..'/resources/logo.png',false,size,size)
  ui():show(require('ui/widget/infomessage'):new{
-  text='Google Drive Shelf\n\n'..tr("Google Drive library for KOReader.\n\nWhole-file reading, offline downloads and native reading-progress sync.\n\nLanguage follows your KOReader interface setting."),
+  text='Google Drive Shelf\n'..F('Version: %s',pluginVersion())..'\n\n'..tr("Google Drive library for KOReader.\n\nWhole-file reading, offline downloads and native reading-progress sync.\n\nLanguage follows your KOReader interface setting."),
   image=logo,image_width=size,image_height=size,alpha=true,
  })
 end
@@ -917,5 +943,6 @@ function Shelf:onResume()if self.core then self.core:wake()end end
 require('gdriveshelf/ux')(Shelf,{shared=shared,root=pluginRoot,bytes=bytes,binaryBytes=binaryBytes,message=message,problem=problem})
 require('gdriveshelf/controls')(Shelf,{shared=shared,root=pluginRoot,bytes=bytes,message=message,problem=problem})
 require('gdriveshelf/preview').install(Shelf,{shared=shared,root=pluginRoot,bytes=bytes,message=message,problem=problem})
+require('gdriveshelf/nextdownloads')(Shelf,{message=message,problem=problem})
 Manage.install(Shelf,{root=pluginRoot,bytes=bytes,binaryBytes=binaryBytes,message=message,problem=problem})
 return Shelf
