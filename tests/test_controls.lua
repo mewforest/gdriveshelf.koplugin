@@ -54,3 +54,24 @@ H.test('transfer shows elapsed time and ETA only while the total and rate are us
  stage,text=p:downloadSummary(e)
  assert(not text:find('left',1,true));H.eq(stage,'Waiting for the device to wake')
 end)
+H.test('a failed download in the queue offers retry and cancellation instead of opening it',function()
+ local p=instance()
+ p.core.state.downloads.book={entry={id='book',name='Book.cbz',size=10},error='Network request failed'}
+ p.core.networkState=function()return 'retry'end
+ p.core.online=function()return true end
+ p.core.indexStatus=function()return {}end
+ local rows
+ p.menu=function(_,_,items)rows=items;return {}end
+ p.replaceMenu=function(_,_,items)rows=items end
+ local retried,cancelled
+ p.core.retryDownload=function(_,id)retried=id end
+ p.core.cancelDownload=function(_,id)cancelled=id;p.core.state.downloads[id]=nil end
+ local buttons
+ p.transferDialog=function(_,_,items)buttons=items;return {}end
+ package.loaded['ui/uimanager']={show=function()end,close=function()end}
+ p:showQueue()
+ assert(rows[3].text:find('Download needs attention',1,true) and not rows[3].text:find('0%',1,true))
+ rows[3].callback();H.eq(buttons[1].text,'Retry download');H.eq(buttons[2].text,'Cancel download')
+ buttons[1].callback();H.eq(retried,'book')
+ rows[3].callback();buttons[2].callback();H.eq(cancelled,'book')
+end)

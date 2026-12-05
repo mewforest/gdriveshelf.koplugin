@@ -100,7 +100,7 @@ end)
 test('default TLS transport rejects hostname mismatch before sending bearer headers',function()
     local names={'socket.http','ssl.https','socketutil','ltn12'}
     local saved={}; for _,name in ipairs(names) do saved[name]=package.loaded[name]; package.loaded[name]=nil end
-    local dns='attacker.test'; local sent=0; local reads=0; local response=200
+    local dns='attacker.test'; local sent=0; local reads=0; local response=200; local slow_download
     local socketutil={block_timeout=60,total_timeout=-1,set_timeout=function(self,b,t) self.block_timeout=b; self.total_timeout=t end}
     package.loaded.socketutil=socketutil
     package.loaded['ltn12']={source={string=function(body) local done=false; return function() if not done then done=true; return body end end end}}
@@ -113,12 +113,23 @@ test('default TLS transport rejects hostname mismatch before sending bearer head
         local c=create(); assert(c:connect(host,port))
         return {sendrequestline=function() sent=sent+1 end,sendheaders=function(_,h) assert(h.authorization=='Bearer old') end,
             receivestatusline=function() return response end,receiveheaders=function() return {etag='"fixture"'} end,
-            receivebody=function(_,_,sink) reads=reads+1; sink('stat') end,close=function() end}
+            receivebody=function(_,_,sink)
+                reads=reads+1
+                if slow_download then
+                    assert(sink('a')); slow_download(); assert(sink('bc'))
+                else sink('stat') end
+            end,close=function() end}
     end}
     local p=Provider.new{credentials={access_token='old'},json=json,ca_file='gdriveshelf.koplugin/cacert.pem'}
     local v,e=p:stat('a'); assert(not v and e.code=='network' and sent==0)
     dns='*.googleapis.com'; assert(p:stat('a').id=='a' and sent==1)
     response=302; v,e=p:stat('a'); assert(not v and e.code=='redirect' and reads==1)
+    response=200
+    local clock=os.time;local now=1000;os.time=function()return now end
+    slow_download=function()now=now+121 end
+    v,e=p:download({id='a',size=3},path)
+    os.time=clock;os.remove(path)
+    assert(v and v.size==3,e and e.message)
     assert(socketutil.block_timeout==60 and socketutil.total_timeout==-1)
     for _,name in ipairs(names) do package.loaded[name]=saved[name] end
 end)

@@ -245,6 +245,7 @@ return function(Shelf,env)
   if state=='auth'then
    rows[1]={text=tr('Renew Google Drive authorization'),callback=function()self:showAuthorizationRenewal()end}
   elseif state~='online'then
+   rows[1].select_enabled=state=='retry'
    rows[#rows+1]={text=tr(({retry='Waiting before retry',offline='Offline mode',sleep='Waiting for the device to wake'})[state]or state),select_enabled=false}
   end
   local index=core:indexStatus()
@@ -267,23 +268,23 @@ return function(Shelf,env)
   local list={};for id,data in pairs(core.state.downloads or{})do list[#list+1]={id=id,data=data}end
   table.sort(list,function(a,b)return a.data.entry.name<b.data.entry.name end)
   for _,record in ipairs(list)do
-   local id,data=record.id,record.data;local value=(core.transfer or{})[id]
+   local id,data=record.id,record.data
    local active=core.jobs.active and core.jobs.active.key=='download:'..id
-   local text=(active and tr('Downloading')or tr('Queued'))..' · '..data.entry.name
-   local detail,percent
-   if value then
-    local stage
-    stage,detail,percent=self:downloadSummary(data.entry)
-    text=stage..' · '..data.entry.name
-   end
-   if data.error then detail=tr('Download needs attention')end
+   local stage,detail,percent=self:downloadSummary(data.entry)
+   local text=stage..' · '..data.entry.name
    rows[#rows+1]={text=text..(detail and ' · '..detail or ''),list_title=active and text or nil,
     list_detail=detail,list_progress=percent,callback=function()
+    if not core.state.downloads[id]then self:showQueue();return end
     local dialog
-    dialog=self:transferDialog(data.entry,{
-     {text=tr('Open'),callback=function()close(dialog);close(self.queue_menu);self:openEntry(data.entry)end},
-     {text=tr('Cancel download'),callback=function()close(dialog);core:cancelDownload(id);self:showQueue()end},
-    })
+    local buttons={}
+    local running=core.jobs.active and core.jobs.active.key=='download:'..id
+    if not running and core:online()then
+     buttons[#buttons+1]={text=tr('Retry download'),callback=function()
+      close(dialog);core:retryDownload(id);self:showQueue()
+     end}
+    end
+    buttons[#buttons+1]={text=tr('Cancel download'),callback=function()close(dialog);core:cancelDownload(id);self:showQueue()end}
+    dialog=self:transferDialog(data.entry,buttons)
     self.queue_download={widget=dialog,entry=data.entry}
     local closed=dialog.onCloseWidget
     dialog.onCloseWidget=function(widget,...)

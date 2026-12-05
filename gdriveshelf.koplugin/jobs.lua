@@ -33,6 +33,7 @@ function Jobs:enqueue(key,task,callback,front,before,progress,local_task,options
  self.task_seq=self.task_seq+1
  local timeout=options and tonumber(options.timeout)
  local job={key=key,task=task,callback=callback,before=before,progress=progress,local_task=local_task,ref=self.task_seq,front=front==true,retry=options and options.retry,automatic=options and options.automatic,timeout=timeout and timeout>0 and timeout<86400 and timeout or nil};self.keys[key]=true
+ job.idle_timeout=options and options.idle_timeout
  if front then table.insert(self.queue,1,job) else self.queue[#self.queue+1]=job end
  self:trace(job,'queued');self:pump();return true
 end
@@ -73,28 +74,42 @@ function Jobs:pump()
  local function report(value)
   if not j.progress or not self.storage.writeJSON then return end
   local now=os.time();if last_report==now and value.stage~='complete'then return end;last_report=now
-  self.storage:writeJSON(j.result_path..'.progress',{received=tonumber(value.received)or 0,total=tonumber(value.total),stage=value.stage=='complete'and 'complete'or 'download',time=now})
+  local stage=value.stage
+  if stage~='complete'and stage~='verify'then stage='download'end
+  self.storage:writeJSON(j.result_path..'.progress',{received=tonumber(value.received)or 0,total=tonumber(value.total),stage=stage,
+   checked=tonumber(value.checked),time=now})
  end
  local ok,pid=pcall(self.backend.start,function()return j.task(report)end,j.result_path)
  if not ok or not pid then self.keys[j.key]=nil;self:trace(j,'failed',{code='spawn'});self:notify(j,nil,{code='spawn',message='Cannot start background process'});return self:pump() end
- j.pid=pid;j.started=os.time();j.last_progress=nil;self.active=j;self:trace(j,'started');self.schedule(self.tick,0.25)
+ j.pid=pid;j.started=os.time();j.last_progress=nil;j.last_activity=j.started;j.failure=nil;self.active=j;self:trace(j,'started');self.schedule(self.tick,0.25)
 end
 function Jobs:poll()
  local j=self.active;if not j then return end
- if j.progress then
+ if j.progress and not j.failure then
   local value=self.storage:readJSON(j.result_path..'.progress',32768)
-  if value and (not j.last_progress or value.time~=j.last_progress.time or value.received~=j.last_progress.received)then j.last_progress=value;pcall(j.progress,value)end
+  local previous=j.last_progress
+  if value then
+   local advanced=not previous or value.received~=previous.received or value.stage~=previous.stage or value.checked~=previous.checked
+   if advanced then j.last_activity=os.time()end
+   if advanced or value.time~=previous.time then j.last_progress=value;pcall(j.progress,value)end
+  end
  end
  if not self.backend.done(j.pid) then
-  if j.timeout and os.time()-j.started>=j.timeout then self:cancel(j.key,{code='timeout',message='Background task timed out'});return end
+  local now=os.time()
+  if j.timeout and now-j.started>=j.timeout then self:cancel(j.key,{code='timeout',message='Background task timed out'});return end
+  if j.idle_timeout and not j.failure and now-j.last_activity>=j.idle_timeout then
+   j.failure={code='network',message='Download stopped receiving data'}
+   self.backend.stop(j.pid)
+  end
   self.schedule(self.tick,0.25);return
  end
  self.active=nil
- local r=self.storage:readJSON(j.result_path,64*1048576);self.storage:remove(j.result_path);self.storage:remove(j.result_path..'.progress')
- local err=r and r.error or (not r and {code='worker',message='Background process exited without a result'})
+ local r=not j.failure and self.storage:readJSON(j.result_path,64*1048576);self.storage:remove(j.result_path);self.storage:remove(j.result_path..'.progress')
+ local err=j.failure or (r and r.error) or (not r and {code='worker',message='Background process exited without a result'})
  if j.retry then
-  local ok,again=pcall(j.retry,r and r.value,err)
+  local ok,again,rotate=pcall(j.retry,r and r.value,err)
   if ok and again==true then
+   if rotate then j.front=false end
    self:retain(j)
    self:trace(j,'deferred',err);self:pump();return
   end

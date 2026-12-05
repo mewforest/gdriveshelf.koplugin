@@ -160,5 +160,29 @@ test('retired account ignores late credentials and queued UI results',function()
  H.eq(writes,0);H.eq(callbacks,0);H.eq(c:networkState(),'auth')
  assert(not c:network('new-request',function()return {}end)and not j.active)
 end)
+test('a saved download survives repeated network errors and can be cancelled during backoff',function()
+ now=1000;local c,j,finish,advance,count=setup()
+ local entry={id='book',name='Book.cbz',parent_id='folder',size=10}
+ local calls=0
+ c.provider_factory=function()return {download=function()return nil,{code='network'}end}end
+ c:open(entry,function(path,err)calls=calls+1;assert(not path and err.code=='cancelled')end)
+ for _,delay in ipairs{1,2,4,8}do
+  finish();assert(calls==0 and c.state.downloads.book and j.keys['download:book'] and not j.active)
+  advance(delay);assert(j.active and j.active.key=='download:book')
+ end
+ finish();c:cancelDownload('book');c:resetNetwork(nil,true);advance(60)
+ assert(calls==1 and count()==5 and not next(j.keys) and not c.state.downloads.book)
+end)
+test('a single retry promotes a saved failed download ahead of the waiting queue',function()
+ now=1000;local c,j,finish=setup()
+ c:network('failure',function()return nil,{code='network'}end)
+ c:network('list:wait',function()return {}end);finish()
+ local entry={id='book',name='Book.cbz',parent_id='folder',size=10}
+ c.state.downloads.book={entry=entry,pool='offline',error='Network request failed'}
+ c.state.downloads.other={entry={id='other',name='Other.cbz',size=10},pool='offline',error='Network request failed'}
+ assert(c:retryDownload('book'))
+ assert(j.active.key=='download:book' and c.state.downloads.book.pool=='offline' and not c.state.downloads.book.error)
+ assert(c.state.downloads.other.error and not j.keys['download:other'])
+end)
 os.time=real_time
 assert(failures==0,tostring(failures)..' network state tests failed')

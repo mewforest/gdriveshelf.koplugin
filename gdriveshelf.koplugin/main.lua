@@ -322,6 +322,7 @@ function Shelf:showAuthorizationRenewal()
  })
 end
 function Shelf:reportRequestError(err)
+ if err and err.silent then return end
  if authorizationError(err)then return self:showAuthorizationRenewal()end
  problem(err)
 end
