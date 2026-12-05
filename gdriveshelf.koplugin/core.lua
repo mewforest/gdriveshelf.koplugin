@@ -56,10 +56,13 @@ function Core:syncNetworkJobs()
  self.jobs:setOffline(self.settings.offline==true or self.sleeping==true)
  if self.last_network_state~=state then self.last_network_state=state;self:emit('network_state')end
 end
-function Core:resetNetwork(clear_auth,explicit)
+function Core:clearNetworkRetry()
  self.retry_after=nil;self.retry_failures=0
- if clear_auth then self.auth_error=nil end
  if self.retry_tick and self.jobs.unschedule then self.jobs.unschedule(self.retry_tick)end
+end
+function Core:resetNetwork(clear_auth,explicit)
+ self:clearNetworkRetry()
+ if clear_auth then self.auth_error=nil end
  self:syncNetworkJobs();self:resume(explicit)
 end
 function Core:suspend()
@@ -110,7 +113,7 @@ function Core:network(key,work,done,front,before,progress,local_task,options)
  if not local_task and not self:online()then return false end
  self.jobs.logger=self.logger;self:syncNetworkJobs()
  local attempts=0
- local job_options={timeout=options and options.timeout,automatic=options and options.automatic}
+ local job_options={timeout=options and options.timeout,automatic=options and options.automatic,idle_timeout=options and options.idle_timeout}
  job_options.retry=function(envelope,err)
   if self.retired then return false end
   if self.logger and envelope and type(envelope.trace)=='table'then
@@ -119,7 +122,7 @@ function Core:network(key,work,done,front,before,progress,local_task,options)
   if envelope and envelope.credentials then self.credentials=envelope.credentials;if self.oncredentials then self.oncredentials(self.credentials)end end
   local result=envelope and envelope.result
   if result then
-   if not local_task then self.retry_after=nil;self.retry_failures=0 end
+   if not local_task then self:clearNetworkRetry()end
    return false
   end
   attempts=attempts+1
@@ -129,14 +132,23 @@ function Core:network(key,work,done,front,before,progress,local_task,options)
    self.retry_failures=math.min((self.retry_failures or 0)+1,6)
    local delay=math.min(30,2^(self.retry_failures-1));local requested=tonumber(err.retry_after)
    if requested and requested==requested and requested>0 then delay=math.max(delay,math.min(86400,requested))end
+   delay=math.ceil(delay)
    self.retry_after=os.time()+delay;self:syncNetworkJobs()
-   if not self.retry_tick then self.retry_tick=function()if self:networkState()=='online'then self:syncNetworkJobs()end end end
+   if not self.retry_tick then
+    self.retry_tick=function()
+     local remaining=(self.retry_after or 0)-os.time()
+     if remaining>0 then self.jobs.schedule(self.retry_tick,remaining)else self:syncNetworkJobs()end
+    end
+   end
    if self.jobs.unschedule then self.jobs.unschedule(self.retry_tick)end
    if self.jobs.schedule then self.jobs.schedule(self.retry_tick,delay)end
   elseif not local_task and err and(err.code=='auth'or err.code=='unauthorized')then
    self.auth_error=true;self:syncNetworkJobs()
   end
-  return transient and attempts<3 or false
+  if not transient then return false end
+  if attempts<3 then return true end
+  local retry_connection=options and options.retry_connection and err.code=='network'
+  return retry_connection==true,retry_connection==true
  end
  return self.jobs:enqueue(key,function(report)
   local p=self:provider();local trace={}
@@ -397,7 +409,7 @@ function Core:loadVisibleFolderCovers(folders,attempts,visible)
  end
  if next(groups)then self:emit('folder_data')end
 end
-function Core:download(entry,pool,callback,automatic,light_prefetch,visibleCard)
+function Core:download(entry,pool,callback,automatic,light_prefetch,visibleCard,front)
  if self.settings.light_mode and automatic and not(light_prefetch and (self.settings.light_prefetch or 0)>0)then return false end
  self:stopRelocation()
  local old=self:cached(entry.id)
@@ -436,6 +448,7 @@ function Core:download(entry,pool,callback,automatic,light_prefetch,visibleCard)
   local victims,err=self:cache():plan(request.pool,size,self:protected(),entry.id)
   if not victims then return nil,errorValue('space',err)end
   if #victims>0 then self:evict(victims)end
+  if request.error then request.error=nil;self:save()end
   self.transfer=self.transfer or {}
   self.transfer[entry.id]={received=0,total=size,started=os.time(),stage='download'}
   self.downloading_id=entry.id;self:emit('download',entry)
@@ -493,7 +506,7 @@ function Core:download(entry,pool,callback,automatic,light_prefetch,visibleCard)
     self:coverMetadata(self:cachedList(entry.parent_id),explicit)
    end
   end
- end,pool~='meta' and callback~=nil,before,function(value)
+ end,front or (pool~='meta' and callback~=nil),before,function(value)
   self.transfer=self.transfer or {}
   local last=self.transfer[entry.id]
   if last and value.received<last.received then last=nil end
@@ -502,7 +515,19 @@ function Core:download(entry,pool,callback,automatic,light_prefetch,visibleCard)
   value.sampled=now
   value.samples=(last and value.received>last.received and (last.samples or 0)+1) or (last and last.samples) or 0
   self.transfer[entry.id]=value;self:emit('transfer',entry)
- end)
+ end,nil,{idle_timeout=45,retry_connection=pool~='meta'})
+end
+function Core:retryDownload(id)
+ local request=self.state.downloads[id]
+ if not request or not self:online()then return false end
+ -- Promote this download before lifting the shared retry delay.
+ local held=self.jobs.hold
+ self.jobs.hold=true
+ self:clearNetworkRetry()
+ self:download(request.entry,request.pool,nil,false,request.light_prefetch,request.visible_card,true)
+ self.jobs.hold=held
+ self:syncNetworkJobs()
+ return true
 end
 function Core:open(entry,callback)
  self:stopRelocation()
@@ -557,7 +582,15 @@ function Core:next(entry)
  return Library.next(list,entry.id,1,self.settings.sort,self.settings.reverse,self.natural,numbers)[1]
 end
 function Core:cancelDownload(id)
- self.state.downloads[id]=nil;self.jobs:cancel('download:'..id);self.state.downloads[id]=nil;self:save()
+ local request=self.state.downloads[id]
+ self.state.downloads[id]=nil
+ if self.background_downloads then self.background_downloads[id]=nil end
+ local err={code='cancelled',message='Cancelled',silent=true}
+ self.jobs:cancel('download:'..id,err)
+ local callbacks=self.waiters[id] or {};self.waiters[id]=nil
+ for _,callback in ipairs(callbacks)do callback(nil,err)end
+ self:save()
+ self:emit('download_cancelled',request and request.entry)
 end
 function Core:clearPool(pool)
  self:stopRelocation()

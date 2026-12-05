@@ -89,3 +89,23 @@ H.test('a retained retry does not overtake a newer foreground intention',functio
  j:enqueue('selected',function()return true end,function()end,true)
  finish();assert(j.keys.old and j.keys.selected);j:setPaused(false);H.eq(j.active.key,'selected')
 end)
+H.test('download timeout follows byte progress and retries only after the old worker is reaped',function()
+ local clock=os.time;local now=1000;os.time=function()return now end
+ local ok,why=pcall(function()
+  local done,stops,starts=false,0,0
+  local records={}
+  local j=Jobs.new{dir='/jobs',storage={remove=function(_,path)records[path]=nil end,readJSON=function(_,path)return records[path]end},
+   backend={start=function()starts=starts+1;return starts end,done=function()return done end,stop=function()stops=stops+1 end},schedule=function()end}
+  j:enqueue('download',function()end,nil,false,nil,function()end,false,{idle_timeout=45,retry=function(_,err)
+   H.eq(err.code,'network');done=false;return true
+  end})
+  local progress=j.active.result_path..'.progress'
+  for _,seconds in ipairs{40,80,120,160}do
+   now=1000+seconds;records[progress]={received=seconds,time=now,stage='download'};j:poll();H.eq(stops,0)
+  end
+  now=1205;records[progress].time=now;j:poll();H.eq(stops,1);H.eq(starts,1)
+  j:poll();H.eq(stops,1);H.eq(starts,1)
+  done=true;j:poll();H.eq(starts,2);assert(j.keys.download and j.active and not records[progress])
+ end)
+ os.time=clock;assert(ok,why)
+end)

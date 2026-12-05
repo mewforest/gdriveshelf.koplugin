@@ -759,7 +759,16 @@ return function(Shelf,env)
   local value=(self.core.transfer or {})[entry.id]or {}
   local state=self.core.networkState and self.core:networkState()or'online'
   local label=({retry='Waiting before retry',sleep='Waiting for the device to wake',offline='Offline mode',auth='Authorization is required'})[state]
-  label=label or (value.stage=='complete'and 'Checking document…'or 'Downloading')
+  local request=(self.core.state.downloads or {})[entry.id]
+  if request then
+   local key='download:'..entry.id
+   local active=self.core.jobs.active and self.core.jobs.active.key==key
+   if not active then
+    if request.error and not (self.core.jobs.keys or {})[key]then return tr('Download needs attention'),tr(request.error)end
+    return tr(label or 'Queued')
+   end
+  end
+  label=label or ((value.stage=='complete'or value.stage=='verify')and 'Checking document…'or 'Downloading')
   local total=tonumber(value.total or entry.size)
   local received=value.received or 0
   local percent=total and total>0 and math.max(0,math.min(1,received/total))or nil
@@ -782,7 +791,7 @@ return function(Shelf,env)
  end
  function Shelf:downloadTitle(entry)
   local stage,detail=self:downloadSummary(entry)
-  return stage..'\n'..entry.name..'\n'..detail
+  return stage..'\n'..entry.name..(detail and '\n'..detail or '')
  end
  function Shelf:transferDialog(entry,buttons)
   local dialog=require('ui/widget/buttondialog'):new{title=self:downloadTitle(entry),buttons={buttons}}
@@ -872,8 +881,13 @@ return function(Shelf,env)
     if self.queue_menu==q and not q._closed and self:whenVisible(q)then self.queue_painted=now;self:showQueue()end
    end)
   end
+  local queue_download=self.queue_download
+  if queue_download and entry and entry.id==queue_download.entry.id and
+   (kind=='downloaded' or kind=='download_cancelled' or (kind=='error' and self.core.state.downloads[entry.id] and self.core.state.downloads[entry.id].error))then
+   UI():close(queue_download.widget)
+  end
   local d=self.download_dialog or self.cover_download or self.queue_download
-  if (kind=='transfer' or kind=='network_state')and d and (not entry or entry.id==d.entry.id)then
+  if (kind=='transfer' or kind=='network_state' or kind=='download')and d and (not entry or entry.id==d.entry.id)then
    local function paint()
     if self.download_dialog~=d and self.cover_download~=d and self.queue_download~=d then return end
     if kind=='transfer' then
@@ -894,7 +908,7 @@ return function(Shelf,env)
    self.scan_dialog:setTitle(tr('Checking folder contents…')..' '..self.core.folder_scan.done)
   end
   if kind=='relocating'and self.move_dialog and err and self:whenVisible(self.move_dialog)then self.move_dialog:setTitle(tr('Moving documents…')..' '..err.received..' / '..tostring(err.total or '?'))end
-  if kind=='download' or kind=='transfer' or kind=='downloaded' or kind=='error'then self:updateReaderTransfer(entry)end
+  if kind=='download' or kind=='transfer' or kind=='downloaded' or kind=='download_cancelled' or kind=='error'then self:updateReaderTransfer(entry)end
   if kind=='downloaded' and entry and self.core.background_downloads and self.core.background_downloads[entry.id] then
    self.core.background_downloads[entry.id]=nil
    self.core.completed_downloads=self.core.completed_downloads or {}

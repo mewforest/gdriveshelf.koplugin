@@ -84,7 +84,7 @@ local function default_transport(ca_file)
             end
         end
         local function sink(chunk, why)
-            if os.time()-started>120 then return nil,'transfer timeout' end
+            if not r.stream_download and os.time()-started>120 then return nil,'transfer timeout' end
             return r.sink(chunk,why)
         end
         -- Use LuaSocket's public low-level API so status is known before media
@@ -377,9 +377,14 @@ local function md5(readChunk)
     return ((le(a)..le(b)..le(c)..le(d)):gsub('.',function(x) return string.format('%02x',x:byte()) end))
 end
 
-local function file_md5(path)
+local function file_md5(path,progress)
     local f=io.open(path,'rb'); if not f then return nil end
-    local result=md5(function()return f:read(65536)end)
+    local checked=0
+    local result=md5(function()
+        local chunk=f:read(65536)
+        if chunk and progress then checked=checked+#chunk;progress(checked)end
+        return chunk
+    end)
     f:close()
     return result
 end
@@ -430,13 +435,15 @@ function Provider:download(entry,path,max_bytes,progress)
     local f=io.open(part,'wb'); if not f then return nil,err('io','Cannot create partial download') end
     local received=0
     local function reset() received=0;f:close(); f=io.open(part,'wb'); return f~=nil end
-    local result,e=self:_request({url=API..'/'..escape(entry.id)..'?alt=media&supportsAllDrives=true',method='GET'},max_bytes,
+    local result,e=self:_request({url=API..'/'..escape(entry.id)..'?alt=media&supportsAllDrives=true',method='GET',stream_download=true},max_bytes,
         function(chunk) received=received+#chunk;if progress then progress{received=received,total=entry.size,stage='download'}end;return f:write(chunk) end, reset)
     local closed=f and f:close()
     if result and not closed then result=nil; e=err('io','Cannot flush download') end
     if result and entry.size and result.size~=entry.size then result=nil; e=err('size_mismatch','Downloaded size differs from metadata') end
     if result and entry.checksum then
-        local digest=file_md5(part)
+        local digest=file_md5(part,progress and function(checked)
+            progress{received=result.size,total=entry.size,stage='verify',checked=checked}
+        end)
         if not digest or digest~=entry.checksum:lower() then result=nil; e=err('checksum_mismatch','Downloaded checksum differs from metadata') end
     end
     if not result then os.remove(part); return nil,e end
